@@ -32,6 +32,29 @@ export type ThreadResult = {
 
 export type InspectionMode = 'online' | 'offline' | 'hercules';
 
+/** Outcome of writing the latest-result JPEG for one camera (new in v1.5.0). */
+export type ResultImageStatus = {
+  role: string;
+  file: string;
+  path: string | null;
+  ok: boolean;
+  method: string | null;
+  error: string | null;
+  saved_at: string | null;
+};
+
+/** Startup progress; the UI shows a banner until ``ready``. */
+export type StartupStatus = {
+  ready: boolean;
+  stage: string;
+  detail: string;
+  error: string | null;
+  /** Something the operator must keep seeing after startup (e.g. a camera that did not open). */
+  warning: string | null;
+  elapsed_s: number;
+  ready_s: number | null;
+};
+
 export type InspectionResult = {
   timestamp: string;
   operator: string;
@@ -42,6 +65,10 @@ export type InspectionResult = {
   thread_result: ThreadResult;
   code_image?: string | null;
   thread_image?: string | null;
+  /** Capture quality of the frame the code verdict came from (v1.5.0). */
+  code_quality?: { score?: number; mean?: number; verdict?: string; message?: string } | null;
+  /** What happened to code_result.jpg / thread_result.jpg on this inspection. */
+  result_images?: { code?: ResultImageStatus; thread?: ResultImageStatus } | null;
   report_id?: string | null;
   report_url?: string | null;
   job_number_cleared?: boolean;

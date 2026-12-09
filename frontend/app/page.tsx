@@ -37,11 +37,13 @@ import type {
   HerculesStatus,
   InspectionResult,
   ReportRecord,
+  ResultImageStatus,
   ROI,
   RoiConfig,
   SaveState,
   RecheckInfo,
   StationMode,
+  StartupStatus,
   Tab,
   ThreadResult,
 } from '@/lib/types';
@@ -179,6 +181,7 @@ type ResultView = {
   attempt: number;
   recheck: boolean;
   recheck_pending: boolean;
+  result_images: InspectionResult['result_images'];
 };
 
 function viewFromResult(r: InspectionResult | HerculesEventResult, partialScan = false): ResultView {
@@ -196,6 +199,7 @@ function viewFromResult(r: InspectionResult | HerculesEventResult, partialScan =
     attempt: partialScan ? 1 : r.attempt ?? 1,
     recheck: partialScan ? false : !!r.recheck,
     recheck_pending: partialScan ? false : !!r.recheck_pending,
+    result_images: partialScan ? null : r.result_images ?? null,
   };
 }
 
@@ -205,6 +209,22 @@ function mergeRecheckView(prev: ResultView | null, next: ResultView): ResultView
     return { ...next, code_image: prev.code_image };
   }
   return next;
+}
+
+const resultImageEntries = (view: ResultView): ResultImageStatus[] =>
+  [view.result_images?.code, view.result_images?.thread].filter(Boolean) as ResultImageStatus[];
+
+/** One line under the result: what happened to the latest JPEGs (saved, saved-as-a-copy, failed). */
+function resultImagesNote(view: ResultView): { text: string; tone: 'muted' | 'warn' | 'bad' } | null {
+  const entries = resultImageEntries(view);
+  if (!entries.length) return null;
+  const failed = entries.find((entry) => !entry.ok);
+  if (failed) return { text: `Result images could not be updated — ${failed.error ?? failed.file}`, tone: 'bad' };
+  const moved = entries.find((entry) => entry.error);
+  if (moved) return { text: moved.error ?? '', tone: 'warn' };
+  const stamps = entries.map((entry) => entry.saved_at?.slice(11, 19)).filter(Boolean) as string[];
+  return { text: stamps.length ? `Result images updated at ${stamps[stamps.length - 1]}` : 'Result images not saved',
+           tone: 'muted' };
 }
 
 /** Pending re-check derived from a result, until the next /api/station/mode poll confirms it. */
@@ -470,6 +490,31 @@ export default function Home() {
     } catch (e) {
       setResultDirError((e as Error).message);
     }
+  }, []);
+
+  // Startup progress: the server answers immediately and brings the model/cameras up in the
+  // background, so the operator gets a banner instead of a window that does nothing.
+  const [startup, setStartup] = useState<StartupStatus | null>(null);
+  useEffect(() => {
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const status = await apiJson<StartupStatus>('/api/station/ready');
+        if (stopped) return;
+        setStartup(status);
+        // Keep asking while something is still wrong: the server clears a "camera did not open"
+        // warning when the operator picks a working camera, and the banner must go away with it.
+        if (!status.ready || status.warning) timer = window.setTimeout(() => void poll(), 700);
+      } catch {
+        if (!stopped) timer = window.setTimeout(() => void poll(), 1500);
+      }
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -1300,6 +1345,15 @@ export default function Home() {
               <span className="font-semibold text-slate-700">Inspection time:</span> {formatElapsed(view.elapsed_ms)}
             </p>
           )}
+          {(() => {
+            const note = resultImagesNote(view);
+            if (!note) return null;
+            const tone = note.tone === 'bad' ? 'font-semibold text-red-600'
+              : note.tone === 'warn' ? 'font-semibold text-amber-700' : 'text-muted-foreground';
+            return (
+              <p data-testid="result-images-status" className={`text-xs ${tone}`}>{note.text}</p>
+            );
+          })()}
         </div>
       ) : (
         !error && !busy && <p className="text-sm text-muted-foreground">{emptyText}</p>
@@ -1409,6 +1463,30 @@ export default function Home() {
           </div>
         </div>
       </header>
+
+      {startup && startup.error && (
+        <div
+          data-testid="startup-banner"
+          className="flex shrink-0 items-center gap-2 border-b border-red-300 bg-red-100 px-6 py-2 text-sm font-semibold text-red-900"
+        >
+          <AlertTriangle className="h-4 w-4" />
+          <span>Station startup failed: {startup.error}</span>
+        </div>
+      )}
+
+      {startup && !startup.error && (startup.warning || !startup.ready) && (
+        <div
+          data-testid="startup-banner"
+          className="flex shrink-0 items-center gap-2 border-b border-amber-300 bg-amber-100 px-6 py-2 text-sm font-semibold text-amber-900"
+        >
+          {startup.warning ? <AlertTriangle className="h-4 w-4" /> : <Loader2 className="h-4 w-4 animate-spin" />}
+          <span>
+            {startup.warning
+              ? startup.warning
+              : `Starting the station: ${startup.stage}${startup.detail ? ` — ${startup.detail}` : ''} (${startup.elapsed_s.toFixed(0)}s)`}
+          </span>
+        </div>
+      )}
 
       <div className="shrink-0 border-b border-slate-200 bg-white">
         <div className="flex items-center justify-between gap-4 px-6">

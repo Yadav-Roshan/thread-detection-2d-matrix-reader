@@ -211,4 +211,44 @@ a thread check for a part the station could not identify (UNREAD).
 The INSPECTION screen should poll this and, when `seq` changes with a `scan`/`thread` result, show it exactly like a manual CHECK.
 
 ## Misc
-`GET /api/health` → `{ status: "ok" }`
+`GET /api/health` → `{ status: "ok" }` — answers as soon as the process listens, before the thread
+model and the cameras are up, so a launcher/monitor can tell "process alive" from "station usable".
+
+`GET /api/station/ready` → startup progress (v1.5.0):
+
+```jsonc
+{ "ready": true, "stage": "ready", "detail": "all cameras open",
+  "error": null, "warning": null, "elapsed_s": 4.6, "ready_s": 3.6 }
+```
+
+`stage` is one of `starting`, `loading thread model`, `thread model ready`, `opening cameras`,
+`waiting for the first frames`, `ready`, `startup failed`. `ready` means the station can be used: the
+thread model is loaded and any configured camera is sending frames that are not black warm-up frames. If
+a configured camera did not open (or only sent black), `ready` is still true so the operator can pick one
+on the feed, and `warning` carries the reason — the UI keeps showing it after startup. `error` means
+startup itself failed. `ready_s` is null while not ready.
+
+`isready` on the Hercules link is stricter than `ready`: it also requires a non-black frame from every
+camera in use, so a `threadpresence` cannot average warm-up frames into a false NOK.
+
+### Result images in the inspection payload (v1.5.0)
+
+Every result that carries images now also reports what happened to the latest JPEG files:
+
+```jsonc
+"result_images": {
+  "code":   { "role": "code", "file": "code_result.jpg", "path": "…\\result_images\\code_result.jpg",
+              "ok": true, "method": "replace", "error": null, "saved_at": "2026-12-09T14:32:07+05:30" },
+  "thread": { … }
+}
+```
+
+`method` is `replace` (atomic), `in-place` (a viewer held the file open) or `alternate` (the viewer
+denied writing, so the image was saved as `code_result_1.jpg` and `error` says which file is locked).
+`ok: false` with an `error` means the image could not be written at all — the inspection itself still
+stands, this field is about the picture on disk.
+
+`code_quality` (also new) reports the capture the code verdict came from:
+`{ "score": 621, "mean": 96, "clipped": 0.004, "verdict": "GOOD", "message": "" }` — verdict is one of
+`GOOD`, `BLURRY`, `DARK`, `GLARE`, `clipped` is the share of blown-out pixels, and `message` is the
+operator advice shown when a read failed.

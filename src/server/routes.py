@@ -7,7 +7,8 @@ import os
 import time
 import threading
 from datetime import datetime, timezone
-from typing import Optional
+from pathlib import Path
+from typing import Callable, Optional
 
 import cv2
 import numpy as np
@@ -17,12 +18,14 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from src.cameras.manager import ROLES, CameraManager, encode_jpeg
+from src.cameras.webcam import is_usable_frame
 from src.core import config
 import re
 
 from dataclasses import dataclass, replace as dc_replace
 
-from src.inspection.pipeline import MANUAL_FORMAT, CodeStep, manual_code_step, overall, run_code_step, run_thread_step, to_data_url
+from src.inspection.pipeline import (MANUAL_FORMAT, CodeStep, manual_code_step, overall, run_code_retry_step,
+                                     run_code_step, run_thread_step, to_data_url)
 from src.inspection.thread_classifier import DetectionParams, ThreadClassifier
 from src.outputs.hercules_server import HerculesServer
 from src.outputs.pdf_report import ReportWriter
@@ -46,6 +49,42 @@ class State:
     # (FastAPI threadpool) and Hercules (asyncio server) can never interleave on the part identity.
     inspect_lock = threading.RLock()
     shutting_down = False
+    # Startup progress. The HTTP server answers as soon as it listens, while the model and the cameras
+    # are brought up in the background, so the operator never faces a window that does nothing.
+    startup: dict = {"ready": False, "stage": "starting", "detail": "", "error": None, "warning": None,
+                     "started": time.monotonic(), "ready_at": None}
+    startup_lock = threading.Lock()
+
+
+def begin_startup() -> None:
+    """Restart the startup clock, so a station that initialises again reports its own timings."""
+    with State.startup_lock:
+        State.startup.update(stage="starting", detail="", ready=False, error=None, warning=None,
+                             started=time.monotonic(), ready_at=None)
+
+
+def set_startup(stage: str, detail: str = "", ready: bool = False, error: Optional[str] = None,
+                warning: Optional[str] = None) -> dict:
+    """Record a startup stage and print it, so the console shows progress instead of staying blank."""
+    with State.startup_lock:
+        State.startup.update(stage=stage, detail=detail, ready=ready, error=error, warning=warning)
+        if ready:
+            State.startup["ready_at"] = time.monotonic()
+        else:
+            State.startup["ready_at"] = None      # ready_s must be null while not ready
+        elapsed = time.monotonic() - State.startup["started"]
+    line = f"[{elapsed:5.1f}s] {stage}" + (f" — {detail}" if detail else "")
+    (logging.getLogger("station.startup").error if error else logging.getLogger("station.startup").info)(line)
+    return startup_status()
+
+
+def startup_status() -> dict:
+    with State.startup_lock:
+        started, ready_at = State.startup["started"], State.startup["ready_at"]
+        data = {key: value for key, value in State.startup.items() if key not in ("started", "ready_at")}
+    data["elapsed_s"] = round(time.monotonic() - started, 1)
+    data["ready_s"] = round(ready_at - started, 1) if ready_at else None
+    return data
 
 
 def get_classifier() -> ThreadClassifier:
@@ -59,9 +98,14 @@ def get_classifier() -> ThreadClassifier:
                 except (FileNotFoundError, ValueError) as exc:  # missing or from an older version
                     logging.getLogger("station.model").warning("Model %s not usable: %s", candidate, exc)
             if State.classifier is None:
+                logging.getLogger("station.model").warning(
+                    "No usable model found — training a new one from %s. This can take several minutes "
+                    "and the station is not ready until it finishes.", config.DATA_DIR)
                 State.classifier = ThreadClassifier.train(config.DATA_DIR)
                 State.classifier.save(config.MODEL_SAVE_PATH)
                 State.classifier_path = str(config.MODEL_SAVE_PATH)
+                logging.getLogger("station.model").info("Thread model trained and saved to %s",
+                                                        State.classifier_path)
         return State.classifier
 
 
@@ -220,6 +264,8 @@ def camera_select(body: SelectRequest) -> dict:
     ok, message = State.cameras.select(body.role, body.index)
     if ok:
         State.settings.set_cameras(State.cameras.active())
+        with State.startup_lock:      # clear only the "camera did not open" warning: never fake readiness
+            State.startup["warning"] = None
     return {"success": ok, "message": message, "active": State.cameras.active()}
 
 
@@ -339,20 +385,110 @@ def _rois_for(frame: np.ndarray, role: str):
 _RESULT_FILES = {"code": "code_result.jpg", "thread": "thread_result.jpg"}
 
 
-def _save_result_image(role: str, image: np.ndarray) -> None:
-    """Overwrite the single latest annotated result image for this camera (atomic replace)."""
+def _write_image(path: Path, payload: bytes, attempts: int = 3) -> tuple[str, Path]:
+    """Write ``payload`` to ``path``, surviving a Windows viewer holding the previous image open.
+
+    ``os.replace`` fails with WinError 5 while another process has the target open (Photos, the
+    Explorer preview pane, a PDF viewer) or when the file carries the read-only attribute - which is
+    exactly the case the station hit: once the operator opened the result image, every later
+    inspection silently kept the old picture. So: clear read-only, try the atomic replace, then fall
+    back to rewriting the file in place (allowed while a reader shares the handle). A viewer that
+    opens with read-sharing only still blocks both, so the last resort is a numbered copy next to it:
+    the operator then gets a fresh image under another name instead of a stale one.
+    """
+    last: Exception | None = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            os.chmod(path, 0o666)                     # clears the read-only attribute on Windows
+        except OSError:
+            pass
+    for attempt in range(attempts):
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_bytes(payload)
+            os.replace(tmp, path)
+            return "replace", path
+        except OSError as exc:
+            last = exc
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            time.sleep(0.02 * (attempt + 1))
+    try:
+        previous = path.read_bytes() if path.exists() else b""
+    except OSError:
+        previous = b""
+    try:
+        with open(path, "wb") as handle:              # in-place rewrite: works while a viewer holds it
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return "in-place", path
+    except OSError as exc:
+        last = exc                                     # report what the last resort saw, not the first
+        try:                                           # a half-written file is worse than the old one
+            if previous:
+                with open(path, "wb") as handle:
+                    handle.write(previous)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+        except OSError:
+            pass
+    for index in range(1, 6):
+        alternate = path.with_name(f"{path.stem}_{index}{path.suffix}")
+        try:
+            with open(alternate, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            return "alternate", alternate
+        except OSError:
+            continue
+    raise last or OSError(f"could not write {path}")
+
+
+def _save_result_image(role: str, image: np.ndarray) -> dict:
+    """Overwrite the single latest annotated result image for this camera, and report what happened."""
     filename = _RESULT_FILES[role]
     folder = State.settings.get_result_images_directory()
+    status = {"role": role, "file": filename, "path": None, "ok": False,
+              "method": None, "error": None, "saved_at": None}
     try:
-        folder.mkdir(parents=True, exist_ok=True)
+        if image is None or getattr(image, "size", 0) == 0:
+            raise ValueError("no image to save")
         ok, buf = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 90])
         if not ok:
             raise RuntimeError("JPEG encoding failed")
-        tmp = folder / (filename + ".tmp")
-        tmp.write_bytes(buf.tobytes())
-        os.replace(tmp, folder / filename)
-    except Exception as exc:  # never block the line because of a result image
-        logging.getLogger("station.results").warning("Could not save %s result image: %s", role, exc)
+        data = buf.tobytes()
+        requested = folder / filename
+        method, path = _write_image(requested, data)
+        written = path.stat().st_size
+        if written != len(data):                      # prove the operator's copy is this inspection
+            raise RuntimeError(f"size mismatch after write ({written} != {len(data)})")
+        try:
+            os.utime(path, None)                      # bump the timestamp so previews refresh
+        except OSError:
+            pass                                      # cosmetic only: the new image is already on disk
+        if path == requested:
+            for stale in folder.glob(f"{path.stem}_[0-9]{path.suffix}"):
+                try:                                  # a copy from an earlier locked write
+                    stale.unlink()
+                except OSError:
+                    pass
+        status.update(ok=True, path=str(path), method=method, file=path.name,
+                      saved_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+        if path != requested:
+            status["error"] = (f"{requested.name} is locked by another program — the new image was "
+                               f"saved as {path.name}")
+        logging.getLogger("station.results").info("result image %s written (%s, %d bytes)",
+                                                  path, method, len(data))
+    except Exception as exc:  # never block the line because of a result image, but never hide it either
+        status["error"] = str(exc)
+        logging.getLogger("station.results").error("Could not save %s result image in %s: %s",
+                                                   role, folder, exc)
+    return status
 
 
 _NOT_SCANNED = {"passed": False, "text": None, "format": None, "message": "2D code not scanned before thread check"}
@@ -372,9 +508,64 @@ def _write_report(code: Optional[CodeStep], thread, operator: str, mode: str, ti
         return None
 
 
+def _camera_usable(role: str) -> bool:
+    """The camera is open and no longer sending black warm-up frames."""
+    return is_usable_frame(State.cameras.frame(role), State.cameras.opened_for(role))
+
+
+def _frame_warmup(role: str, frame: Optional[np.ndarray]) -> Optional[str]:
+    """The reason this frame cannot be inspected yet, or None.
+
+    Startup no longer blocks the port until the cameras deliver a real frame, so a ``threadpresence``
+    (or an operator pressing CHECK) in the first seconds could average black frames into a false NOK -
+    and write a NO-GO report for it. v1.4.1 was protected by accident (the port was not up yet); the
+    inspection path has to gate itself, on the exact frame it is about to score.
+    """
+    if is_usable_frame(frame, State.cameras.opened_for(role)):
+        return None
+    return f"{role} camera is still warming up — try again in a moment"
+
+
+def _require_usable(role: str, frame: Optional[np.ndarray]) -> None:
+    message = _frame_warmup(role, frame)
+    if message:
+        raise HTTPException(status_code=503, detail=message)
+
+
+def _code_hints() -> Optional[list[dict]]:
+    """Where the code was read last time, plus the frame size it was measured on.
+
+    The size has to travel with the box: after a reconnect the camera can come back at another
+    resolution, and a box from a 1280-wide frame lands off the edge of a 640-wide one.
+    """
+    if _bypass():
+        return None
+    hint = State.settings.get_code_hint()
+    return [{"box": hint["box"], "frame": hint["frame"]}] if hint else None
+
+
+def _remember_code(code: CodeStep, frame: Optional[np.ndarray]) -> None:
+    """Learn the mark position and the sharpness of a good capture, so the next read is a fast crop
+    and the capture-quality advice is calibrated to this station."""
+    if not (code.result.get("passed") and code.box and frame is not None):
+        return
+    if code.result.get("format") == MANUAL_FORMAT:
+        return
+    try:
+        State.settings.set_code_hint(code.box, (frame.shape[1], frame.shape[0]), code.decoded_number)
+    except Exception as exc:
+        logging.getLogger("station.reader").warning("Could not remember the code position: %s", exc)
+    score = float((code.quality or {}).get("score") or 0)
+    if score > 0:
+        try:
+            State.settings.note_sharpness(score)
+        except Exception as exc:
+            logging.getLogger("station.reader").warning("Could not update the sharpness baseline: %s", exc)
+
+
 def _payload(code: Optional[CodeStep], thread, operator: str, mode: str, timestamp: datetime,
              report_id: Optional[str], elapsed_ms: Optional[int] = None, attempt: int = 1,
-             recheck_pending: bool = False) -> dict:
+             recheck_pending: bool = False, result_images: Optional[dict] = None) -> dict:
     return {
         "timestamp": timestamp.astimezone(timezone.utc).isoformat(),
         "attempt": attempt,
@@ -386,9 +577,11 @@ def _payload(code: Optional[CodeStep], thread, operator: str, mode: str, timesta
         "overall_result": overall(code, thread),
         "decoded_number": code.decoded_number if code else None,
         "code_result": code.result if code else _NOT_SCANNED,
+        "code_quality": (code.quality or {}) if code else {},
         "thread_result": thread.result,
         "code_image": to_data_url(code.image) if code is not None and code.image is not None and attempt == 1 else None,
         "thread_image": to_data_url(thread.image),
+        "result_images": result_images or {},
         "report_id": report_id,
         "report_url": f"/api/reports/file/{report_id}" if report_id else None,
     }
@@ -400,9 +593,12 @@ def _elapsed_ms(start: float) -> int:
 
 def _run_inspection(code_frame: Optional[np.ndarray], thread_frame: np.ndarray, operator: str, mode: str,
                     started: Optional[float] = None, job_number: Optional[str] = None,
-                    use_recheck: bool = False, new_part: bool = False) -> dict:
+                    use_recheck: bool = False, new_part: bool = False,
+                    fetch_code: Optional[Callable[[], Optional[np.ndarray]]] = None) -> dict:
     """``started`` = perf_counter() when the inspection began (frame capture for live checks).
     With ``job_number`` the 2D reader is bypassed and the number is used as the part identity.
+    With ``fetch_code`` the code is read from a live burst (best capture of a few frames), so a
+    momentarily soft/dark frame is retried instead of turning the part into a NO-GO.
     With ``use_recheck`` only the thread is checked and the kept part identity is reused; the kept part is
     read under the lock, so a "New part" / scan that happened meanwhile is respected.
     ``new_part`` (a normal CHECK) drops any kept part and any unpaired Hercules scan first."""
@@ -420,8 +616,19 @@ def _run_inspection(code_frame: Optional[np.ndarray], thread_frame: np.ndarray, 
         try:
             if pending:
                 code = _recheck_code(pending)
+            elif job_number:
+                bypass_frame = fetch_code() if fetch_code is not None else code_frame
+                code = manual_code_step(job_number, bypass_frame)
+            elif fetch_code is not None:
+                code = run_code_retry_step(fetch_code, lambda frame: _rois_for(frame, "code"),
+                                           _code_hints(), State.settings.sharpness_baseline(),
+                                           budget=config.CODE_READ_BUDGET_S,
+                                           captures=config.CODE_READ_CAPTURES)
             else:
-                code = manual_code_step(job_number) if job_number else run_code_step(code_frame, _rois_for(code_frame, "code"))
+                if code_frame is None:
+                    raise HTTPException(status_code=400, detail="No 2D code image supplied")
+                code = run_code_step(code_frame, _rois_for(code_frame, "code"), None,
+                                     State.settings.sharpness_baseline())
             thread = run_thread_step(thread_frame, _rois_for(thread_frame, "thread"),
                                      get_classifier(), State.settings.get_detection())
         except ValueError as exc:
@@ -432,20 +639,25 @@ def _run_inspection(code_frame: Optional[np.ndarray], thread_frame: np.ndarray, 
             if mode != "offline" and pending:
                 _keep_after_error(pending.code, attempt)
             raise
+        result_images = {}
         if code.image is not None and not pending:
-            _save_result_image("code", code.image)
-        _save_result_image("thread", thread.image)
+            result_images["code"] = _save_result_image("code", code.image)
+            if mode != "offline":      # an uploaded image says nothing about where the live mark sits
+                _remember_code(code, code.image)
+        result_images["thread"] = _save_result_image("thread", thread.image)
         now = datetime.now().astimezone()
         report_id = _write_report(code, thread, operator, mode, now, attempt)
         kept = _note_thread_outcome(code, thread.passed, thread.result["state"], attempt) if mode != "offline" else False
         if job_number and State.job_number == job_number:
             State.job_number = None                 # one job number per thread check (a newer one typed meanwhile stays)
     elapsed = _elapsed_ms(started)
+    quality = (code.quality or {}).get("verdict", "")
     logging.getLogger("station.inspect").info(
-        "%s check: part=%s code=%s thread=%s -> %s attempt=%d report=%s time=%dms", mode, code.decoded_number,
-        "OK" if code.result["passed"] else "NOREAD", thread.result["state"], overall(code, thread), attempt,
-        report_id, elapsed)
-    return _payload(code, thread, operator, mode, now, report_id, elapsed, attempt, kept)
+        "%s check: part=%s code=%s%s thread=%s -> %s attempt=%d report=%s time=%dms",
+        mode, code.decoded_number, "OK" if code.result["passed"] else "NOREAD",
+        f" ({quality})" if quality and not code.result["passed"] else "",
+        thread.result["state"], overall(code, thread), attempt, report_id, elapsed)
+    return _payload(code, thread, operator, mode, now, report_id, elapsed, attempt, kept, result_images)
 
 
 @router.post("/api/inspect")
@@ -458,7 +670,9 @@ def inspect_online(body: InspectRequest) -> dict:
         thread_frame = State.cameras.averaged_frame("thread")
         if thread_frame is None:
             raise HTTPException(status_code=503, detail="thread camera not connected — select it on the feed")
-        result = _run_inspection(None, thread_frame, body.operator, "online", started, job_number=job, new_part=True)
+        _require_usable("thread", thread_frame)   # a black warm-up frame would be a false NOK
+        result = _run_inspection(None, thread_frame, body.operator, "online", started, job_number=job,
+                                 new_part=True, fetch_code=lambda: State.cameras.frame("code"))
         return {**result, "job_number_cleared": True}
     code_frame = State.cameras.frame("code")
     thread_frame = State.cameras.averaged_frame("thread")  # 3-frame mean for repeatability
@@ -466,7 +680,10 @@ def inspect_online(body: InspectRequest) -> dict:
     if missing:   # nothing is changed (the kept part stays) when a camera is missing
         raise HTTPException(status_code=503,
                             detail=" and ".join(missing) + " camera not connected — select it on the feed")
-    return _run_inspection(code_frame, thread_frame, body.operator, "online", started, new_part=True)
+    _require_usable("thread", thread_frame)   # a black warm-up frame would be a false NOK
+    _require_usable("code", code_frame)
+    return _run_inspection(None, thread_frame, body.operator, "online", started, new_part=True,
+                           fetch_code=lambda: State.cameras.frame("code"))
 
 
 @router.post("/api/inspect/recheck")
@@ -479,6 +696,7 @@ def inspect_recheck(body: InspectRequest) -> dict:
     thread_frame = State.cameras.averaged_frame("thread")
     if thread_frame is None:
         raise HTTPException(status_code=503, detail="thread camera not connected — select it on the feed")
+    _require_usable("thread", thread_frame)
     return _run_inspection(None, thread_frame, body.operator, "online", started, use_recheck=True)
 
 
@@ -505,8 +723,13 @@ async def inspect_offline(
 
 # ------------------------------------------------------------------ hercules handlers
 def hercules_ready() -> bool:
+    """Ready for Hercules only when every camera in use sends a frame that is not a black warm-up frame.
+
+    ``isready`` answering yes while a borescope is still spinning its LED up is what makes the next
+    ``threadpresence`` average black into a false NOK.
+    """
     roles = ("thread",) if _bypass() else ROLES
-    return all(State.cameras.frame(role) is not None for role in roles) and State.classifier is not None
+    return State.classifier is not None and all(_camera_usable(role) for role in roles)
 
 
 _NO_JOB = {"passed": False, "text": None, "format": MANUAL_FORMAT,
@@ -522,26 +745,43 @@ def hercules_scan() -> tuple[str, dict]:
             job = State.job_number
             # A noread is remembered too: the next threadpresence then belongs to an UNIDENTIFIED part and is
             # never filed under a number typed after Hercules was told "noread".
-            State.last_scan = (manual_code_step(job) if job
+            bypass_frame = State.cameras.frame("code")   # so code_result.jpg still updates on a bypassed line
+            State.last_scan = (manual_code_step(job, bypass_frame) if job
                                else CodeStep(result=dict(_NO_JOB), decoded_number=None, image=None))
-            code_result = State.last_scan.result
+            code = State.last_scan
+            result_images = {}
+            if code.image is not None:
+                result_images["code"] = _save_result_image("code", code.image)
+            code_result = code.result
         result = {"timestamp": datetime.now(timezone.utc).isoformat(), "elapsed_ms": _elapsed_ms(started),
                   "mode": "hercules", "operator": "Hercules", "decoded_number": job,
-                  "code_result": code_result, "code_image": None}
+                  "code_result": code_result, "code_quality": code.quality,
+                  "result_images": result_images,
+                  "code_image": to_data_url(code.image) if code.image is not None else None}
         return (job if job else cfg["scan_fail_reply"]), result
     frame = State.cameras.frame("code")
     if frame is None:
         raise RuntimeError("2D code camera not connected")
+    warmup = _frame_warmup("code", frame)
+    if warmup:                                   # black warm-up frame: let the PLC retry instead
+        raise RuntimeError(warmup)
     with State.inspect_lock:
         _clear_recheck("new part (scanjobno)")
-        code = run_code_step(frame, _rois_for(frame, "code"))
-        _save_result_image("code", code.image)
+        code = run_code_retry_step(lambda: State.cameras.frame("code"),
+                                   lambda f: _rois_for(f, "code"), _code_hints(),
+                                   State.settings.sharpness_baseline(), budget=config.CODE_READ_BUDGET_S,
+                                   captures=config.CODE_READ_CAPTURES)
+        result_images = {}
+        if code.image is not None:
+            result_images["code"] = _save_result_image("code", code.image)
+            _remember_code(code, code.image)
         State.last_scan = code
     reply = code.decoded_number if code.result["passed"] else cfg["scan_fail_reply"]
     result = {"timestamp": datetime.now(timezone.utc).isoformat(), "elapsed_ms": _elapsed_ms(started),
               "mode": "hercules", "operator": "Hercules",
               "decoded_number": code.decoded_number, "code_result": code.result,
-              "code_image": to_data_url(code.image)}
+              "code_quality": code.quality, "result_images": result_images,
+              "code_image": to_data_url(code.image) if code.image is not None else None}
     return reply, result
 
 
@@ -557,7 +797,8 @@ def _hercules_part() -> tuple[Optional[CodeStep], int]:
             State.job_number = None                     # the scanned job number is used up by this check
         return code, 1
     if _bypass() and State.job_number:
-        code = manual_code_step(State.job_number)
+        # The code camera frame is captured here too, so code_result.jpg keeps up on this path as well.
+        code = manual_code_step(State.job_number, State.cameras.frame("code"))
         State.job_number = None                         # one job number per thread check
         _clear_recheck("new job number")
         return code, 1
@@ -576,22 +817,35 @@ def hercules_thread() -> tuple[str, dict]:
         if frame is None:
             _keep_after_error(code, attempt)            # threadpresence can simply be sent again
             raise RuntimeError("Thread camera not connected")
+        warmup = _frame_warmup("thread", frame)
+        if warmup:
+            _keep_after_error(code, attempt)            # a warm-up frame is not a thread check
+            raise RuntimeError(warmup)
         try:
             thread = run_thread_step(frame, _rois_for(frame, "thread"), get_classifier(), State.settings.get_detection())
         except Exception:
             _keep_after_error(code, attempt)
             raise
-        _save_result_image("thread", thread.image)
+        result_images = {"thread": _save_result_image("thread", thread.image)}
+        if code is not None and code.image is not None and attempt == 1:
+            # a fresh code capture (scanjobno or a typed job number); a re-check keeps the earlier image
+            result_images["code"] = _save_result_image("code", code.image)
         now = datetime.now().astimezone()
         report_id = _write_report(code, thread, "Hercules", "hercules", now, attempt)
         pending = _note_thread_outcome(code, thread.passed, thread.result["state"], attempt)
     # The reply follows the station verdict: threadok only for a GO (identified part AND thread present).
     reply = cfg["thread_ok_reply"] if overall(code, thread) == "GO" else cfg["thread_nok_reply"]
     return reply, _payload(code, thread, "Hercules", "hercules", now, report_id, _elapsed_ms(started),
-                           attempt, pending)
+                           attempt, pending, result_images)
 
 
 State.hercules.set_handlers(ready=hercules_ready, scan=hercules_scan, thread=hercules_thread)
+
+
+@router.get("/api/station/ready")
+def station_ready() -> dict:
+    """Startup progress (the UI and the browser launcher wait for ``ready``)."""
+    return startup_status()
 
 
 @router.get("/api/station/mode")

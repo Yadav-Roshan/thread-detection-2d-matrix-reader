@@ -6,6 +6,21 @@ Shop-floor POKA YOKE station (FastAPI + OpenCV + Next.js), styled and structured
 2. Verify the tapped hole has thread, using a borescope (camera 02).
 3. GO only if the code is read **and** thread is PRESENT. Every inspection writes a **PDF report** (no database).
 
+## v1.5.0 — fixes for the December customer complaints
+
+- **The 2D code no longer "sometimes reads, then stops".** The reader's whole 4 s budget was spent on
+  36 of its 496 decode attempts; the preprocessing that actually decodes these marks was never
+  reached. It now searches in measured order with a per-stage budget, remembers where the mark sat
+  (a fixture never moves it), tries up to three captures, and reports *why* a read failed
+  ("code out of focus", "frame too dark", "glare on the part") instead of a generic message.
+  Measurements and the frame-level evidence: [`docs/DECODE_NOTES.md`](docs/DECODE_NOTES.md).
+- **The latest result image is always rewritten.** `os.replace` failed silently whenever a viewer held
+  the file open or it was read-only; that is now recovered, and the UI prints
+  "Result images updated at HH:MM:SS" (or the exact error). The bypass path used to skip the code
+  image entirely — it no longer does, in the UI and on the Hercules line.
+- **Startup answers in about 3 s instead of 9.7 s, and prints what it is doing.** The model and cameras
+  load in the background; the browser opens when the station is usable and the UI shows a starting banner.
+
 ## Run
 
 ```powershell

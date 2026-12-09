@@ -170,7 +170,9 @@ def test_bypass_job_number_recheck(client, cams, herc):
     try:
         r = client.post("/api/inspect", json={"job_number": "JOB-R1"}).json()
         assert r["overall_result"] == "NO_GO" and r["recheck_pending"] is True
-        assert mode(client)["recheck"] == {**mode(client)["recheck"], "part": "JOB-R1", "source": "job"}
+        # one snapshot: comparing two live reads races the expires_in_s countdown
+        recheck = mode(client)["recheck"]
+        assert recheck["part"] == "JOB-R1" and recheck["source"] == "job"
         cams["thread"] = cv2.imread(str(THREAD))
         assert herc.ask("threadpresence") == "threadok"   # Hercules re-check uses the kept job number
         assert last_result(client)["decoded_number"] == "JOB-R1" and last_result(client)["attempt"] == 2

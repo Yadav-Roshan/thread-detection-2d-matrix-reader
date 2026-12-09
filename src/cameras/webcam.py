@@ -17,6 +17,25 @@ def _backend() -> int:
     return cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
 
 
+BLACK_MEAN = 3.0   # a borescope sends near-black frames while its sensor / LED warms up
+
+
+def is_usable_frame(frame: Optional[np.ndarray], opened_for: Optional[float] = None,
+                    grace: Optional[float] = None) -> bool:
+    """True for a frame that is not one of those black warm-up frames.
+
+    ``opened_for`` is how long the device has been open: after ``grace`` seconds (``CAMERA_WARMUP_S``)
+    a dark image is accepted as the real scene, so a borescope looking into an unlit bore cannot keep
+    the station - or the Hercules link - "not ready" forever.
+    """
+    if frame is None:
+        return False
+    if float(frame.mean()) > BLACK_MEAN:
+        return True
+    limit = config.CAMERA_WARMUP_S if grace is None else grace
+    return opened_for is not None and opened_for > limit
+
+
 def open_capture(index: int) -> cv2.VideoCapture:
     cap = cv2.VideoCapture(index, _backend())
     if not cap.isOpened():
@@ -37,6 +56,7 @@ class WebcamCamera:
     releases it. DirectShow captures misbehave when opened on one thread and read on another."""
 
     STALE_SECONDS = 3.0   # no frame for this long -> reopen the device
+    BLACK_MEAN = BLACK_MEAN
 
     def __init__(self, index: int):
         self.index = index
@@ -46,16 +66,21 @@ class WebcamCamera:
         self._lock = threading.Lock()
         self._running = False
         self._opened = threading.Event()
+        self._opened_at = 0.0
         self._thread: Optional[threading.Thread] = None
         self.reconnects = 0
 
-    def connect(self, timeout: float = 6.0) -> bool:
+    def connect(self, timeout: float = 6.0, require_frame: bool = True) -> bool:
+        """Open the device. ``require_frame=False`` returns as soon as the device is open — used at
+        startup, where waiting for the sensor to warm up would hold the operator up for seconds."""
         self._running = True
         self._thread = threading.Thread(target=self._loop, name=f"cam-{self.index}", daemon=True)
         self._thread.start()
         if not self._opened.wait(timeout=timeout / 2):
             self.disconnect()
             return False
+        if not require_frame:
+            return True
         # Borescopes emit black frames while the sensor/LED warms up; wait for a real image
         # (or accept whatever arrives after the warm-up window, e.g. a genuinely dark scene).
         start = time.monotonic()
@@ -81,6 +106,7 @@ class WebcamCamera:
                             return  # initial open failed; connect() reports it
                         time.sleep(1.0)
                         continue
+                    self._opened_at = time.monotonic()
                     self._opened.set()
                     last_ok = time.monotonic()
                 ok, frame = cap.read()
@@ -107,6 +133,19 @@ class WebcamCamera:
             if self._frame is None or time.monotonic() - self._frame_time > max_age:
                 return None
             return self._frame.copy()
+
+    def opened_for(self) -> float:
+        """Seconds since the device came up (0 when it has never opened)."""
+        return time.monotonic() - self._opened_at if self._opened_at else 0.0
+
+    def has_real_frame(self, grace: Optional[float] = None) -> bool:
+        """True once the camera sends something other than its black warm-up frames.
+
+        A borescope's sensor and LED need a moment, and a black frame is not a usable capture - it
+        would average into a false NOK. After ``grace`` seconds (``CAMERA_WARMUP_S``) a dark image is
+        accepted as the real scene, so an unlit view cannot keep the station "not ready" forever.
+        """
+        return is_usable_frame(self.get_frame(), self.opened_for(), grace)
 
     def get_averaged_frame(self, count: int = 3, timeout: float = 1.0) -> Optional[np.ndarray]:
         """Mean of the next ``count`` fresh frames — suppresses sensor noise for repeatable decisions.

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -135,6 +136,56 @@ class SettingsStore:
             data["result_images_directory"] = str(path) if custom else None
             _write(self.dir / "report_config.json", data)
         return path
+
+    # Remembered code position + the sharpness this station achieves on a good part.
+    # A fixed fixture never moves the mark, so the last good position is a reliable hint (a full-frame
+    # search becomes a ~10 ms crop read), and a rolling sharpness baseline is what makes the capture
+    # quality check meaningful on a machine whose lens/lighting differs from the one it was tuned on.
+    @property
+    def _hint_path(self) -> Path:
+        return self.dir / "code_hint.json"
+
+    def get_code_hint(self) -> dict | None:
+        data = _read(self._hint_path, {})
+        box, frame = data.get("box"), data.get("frame")
+        if not (isinstance(box, list) and len(box) == 4 and isinstance(frame, list) and len(frame) == 2):
+            return None
+        return {"box": [int(v) for v in box], "frame": [int(v) for v in frame],
+                "text": data.get("text"), "baseline": float(data.get("baseline") or 0.0),
+                "updated": data.get("updated")}
+
+    def code_hint_box(self) -> tuple[int, int, int, int] | None:
+        hint = self.get_code_hint()
+        return tuple(hint["box"]) if hint else None  # type: ignore[return-value]
+
+    def sharpness_baseline(self) -> float | None:
+        hint = self.get_code_hint()
+        baseline = hint["baseline"] if hint else 0.0
+        return baseline or None
+
+    def _update_hint(self, **changes) -> dict:
+        with _lock:
+            data = _read(self._hint_path, {})
+            data.update({k: v for k, v in changes.items() if v is not None})
+            _write(self._hint_path, data)
+        return data
+
+    def set_code_hint(self, box, frame, text: str | None = None) -> dict:
+        return self._update_hint(box=[int(v) for v in box], frame=[int(v) for v in frame], text=text,
+                                 updated=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+    def note_sharpness(self, score: float) -> float:
+        """Fold the sharpness of a successful read into the station baseline (slow EMA).
+
+        Only successful reads feed it, so it describes "what this station achieves when it works".
+        """
+        with _lock:
+            data = _read(self._hint_path, {})
+            previous = float(data.get("baseline") or 0.0)
+            baseline = score if previous <= 0 else 0.9 * previous + 0.1 * score
+            data["baseline"] = round(max(1.0, baseline), 2)
+            _write(self._hint_path, data)
+        return data["baseline"]
 
     # Station mode (persisted across restarts)
     def get_bypass_code_reader(self) -> bool:

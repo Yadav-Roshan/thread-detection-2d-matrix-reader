@@ -18,6 +18,10 @@ class CameraManager:
     def __init__(self) -> None:
         self._cameras: dict[str, Optional[WebcamCamera]] = {role: None for role in ROLES}
         self._lock = threading.RLock()
+        # Serialises the *actual* device opens: startup opens the configured cameras while the UI can
+        # ask for a device list, and opening the same index twice at once hangs or fails on Windows
+        # drivers. Never taken while waiting for ``_lock`` in the other direction.
+        self._open_lock = threading.Lock()
         self._discovery_cache: tuple[float, list[dict]] | None = None
 
     def active(self) -> dict[str, Optional[int]]:
@@ -46,19 +50,20 @@ class CameraManager:
                 width, height = in_use[index].size()
                 devices.append(_device(index, width, height))
                 continue
-            cap = open_capture(index)
-            try:
-                if not cap.isOpened():
-                    continue
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    continue
-                devices.append(_device(index, frame.shape[1], frame.shape[0]))
-            finally:
-                cap.release()
+            with self._open_lock:                     # one real device open at a time
+                cap = open_capture(index)
+                try:
+                    if not cap.isOpened():
+                        continue
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        continue
+                    devices.append(_device(index, frame.shape[1], frame.shape[0]))
+                finally:
+                    cap.release()
         return devices
 
-    def select(self, role: str, index: int) -> tuple[bool, str]:
+    def select(self, role: str, index: int, require_frame: bool = True) -> tuple[bool, str]:
         if role not in ROLES:
             raise ValueError(f"Unknown camera role '{role}'")
         with self._lock:
@@ -72,7 +77,9 @@ class CameraManager:
                 current.disconnect()
                 self._cameras[role] = None
             cam = WebcamCamera(index)
-            if not cam.connect():
+            with self._open_lock:                     # one real device open at a time
+                connected = cam.connect(require_frame=require_frame)
+            if not connected:
                 return False, f"Could not open camera {index}. Check the cable and close other apps using it."
             self._cameras[role] = cam
             return True, f"Camera {index} connected"
@@ -87,6 +94,16 @@ class CameraManager:
     def frame(self, role: str):
         cam = self.get(role)
         return cam.get_frame() if cam else None
+
+    def has_real_frame(self, role: str) -> bool:
+        """The camera is open and no longer sending black warm-up frames."""
+        cam = self.get(role)
+        return bool(cam and cam.has_real_frame())
+
+    def opened_for(self, role: str) -> float:
+        """Seconds the camera has been open (0 when it is not open)."""
+        cam = self.get(role)
+        return cam.opened_for() if cam else 0.0
 
     def averaged_frame(self, role: str, count: int = 3):
         cam = self.get(role)

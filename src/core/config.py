@@ -62,10 +62,19 @@ CAMERA_HEIGHT = int(os.getenv("CAMERA_HEIGHT", "720"))
 # Optional device indices to open at startup, e.g. CODE_CAMERA_INDEX=0 THREAD_CAMERA_INDEX=1
 CODE_CAMERA_INDEX = os.getenv("CODE_CAMERA_INDEX")
 THREAD_CAMERA_INDEX = os.getenv("THREAD_CAMERA_INDEX")
+# How long startup waits for a freshly opened camera to deliver a real (non-warm-up) frame before
+# saying so. The server itself answers immediately; this only gates the "ready" flag.
+CAMERA_WARMUP_S = float(os.getenv("CAMERA_WARMUP_S", "6"))
 
 # A part kept for a thread re-check (after a NOK) is dropped after this many minutes without a check,
 # so a re-check can't be filed under a part that has long left the station. 0 = never expire.
 RECHECK_TIMEOUT_MIN = float(os.getenv("RECHECK_TIMEOUT_MIN", "15"))
+
+# Time budget for reading the 2D code on a live check, and how many captures it may use. The reader
+# stops at the first frame that decodes, so a good part is read in ~10-50 ms; the rest of the budget
+# is only spent when the mark really is hard to read.
+CODE_READ_BUDGET_S = float(os.getenv("CODE_READ_BUDGET_S", "4"))
+CODE_READ_CAPTURES = int(os.getenv("CODE_READ_CAPTURES", "3"))
 
 # SHA-256 of the SETUP password. Same default as cut-mark-station (same client).
 DEFAULT_PASSWORD_HASH = "f01fd40abb0c501e1207cb810d1e1cd9f22df8b1cccf7b071b0d2ae060e12fc6"

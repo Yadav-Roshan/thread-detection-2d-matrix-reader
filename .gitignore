@@ -14,3 +14,6 @@ frontend/out/
 .env
 release/
 result_images/
+*.tsbuildinfo
+# customer-supplied evidence (parts, job numbers) - never published
+data/New-Bugs/
