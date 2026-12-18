@@ -153,7 +153,10 @@ Source: `packaging/Update_Station.ps1`, packed into the .bat by `scripts/make_up
 
 ```powershell
 uv run pytest -q              # backend incl. PDF + Hercules TCP protocol
+cd frontend; npx tsc --noEmit # TypeScript
 cd frontend; npm run test:e2e # UI (mocked API)
+# packaged exe regression (start CamShaft_Inspection_Station.exe first, e.g. PORT=8766 OPEN_BROWSER=0):
+uv run --no-project python scripts/regress_packaged.py http://127.0.0.1:8766
 ```
 
 See `docs/API.md` for the HTTP API.
