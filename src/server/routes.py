@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from src.cameras.manager import ROLES, CameraManager, encode_jpeg
@@ -384,8 +384,142 @@ def _rois_for(frame: np.ndarray, role: str):
 
 _RESULT_FILES = {"code": "code_result.jpg", "thread": "thread_result.jpg"}
 
+# A viewer that opens a result image read-only (Photos, the Explorer preview pane, a viewer on a shared
+# folder) blocks every write to that name until it lets go. When that happens the new image goes to a
+# numbered copy AND the canonical name is remembered and retried by one background worker per camera, so
+# the file the operator watches catches up the moment the viewer releases it instead of staying old until
+# the next part (v1.5.0 shipped only the numbered copy: the watched name stayed old for good).
+_LOCK_RETRY_INTERVAL_S = 0.3      # first wait before retrying a blocked canonical name
+_LOCK_RETRY_MAX_INTERVAL_S = 3.0  # backoff cap
+_LOCK_RETRY_WINDOW_S = 600.0      # stop after this long (a viewer left open on the file all shift)
+_write_locks = {role: threading.Lock() for role in _RESULT_FILES}   # one write lock per camera, never shared
+_state_lock = threading.Lock()    # guards the dicts below only — never held across file I/O
+_locked: dict[str, dict] = {}     # role -> {"path", "data", "deadline"} the canonical name is still owed
+_wake: dict[str, threading.Event] = {}  # role -> the ONE retry worker's wake-up event
+_LATEST_RESULT: dict[str, bytes] = {}   # role -> JPEG of the newest inspection, served over HTTP
+_LATEST_SAVED_AT: dict[str, str] = {}   # role -> when that JPEG was produced (local ISO, shown as X-Saved-At)
 
-def _write_image(path: Path, payload: bytes, attempts: int = 3) -> tuple[str, Path]:
+
+def _touch(path: Path) -> None:
+    """Bump the timestamp so previews refresh (cosmetic only: the image is already on disk)."""
+    try:
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _drop_stale_copies(requested: Path) -> None:
+    """Delete the numbered copies left by earlier locked writes once the canonical name is current."""
+    for stale in requested.parent.glob(f"{requested.stem}_[0-9]{requested.suffix}"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass                                      # a viewer still holds that copy open; next time
+
+
+def _arm_locked_retry(role: str, requested: Path, data: bytes) -> None:
+    """Remember an image that could not take the canonical name and wake this camera's retry worker.
+
+    One long-lived worker per camera: a locked inspection only replaces the remembered image (a newer
+    inspection supersedes an older one) instead of spawning threads that all rewrite the file. The
+    caller holds ``_write_locks[role]``.
+    """
+    with _state_lock:
+        _locked[role] = {"path": requested, "data": data,
+                         "deadline": time.monotonic() + _LOCK_RETRY_WINDOW_S}
+        wake = _wake.get(role)
+        if wake is None:
+            wake = _wake[role] = threading.Event()
+            threading.Thread(target=_retry_locked_write, args=(role, wake),
+                             name=f"result-image-{role}", daemon=True).start()
+    wake.set()
+
+
+def _retry_locked_write(role: str, wake: threading.Event) -> None:
+    """Put the newest image on the canonical name as soon as the program holding it lets go."""
+    log = logging.getLogger("station.results")
+    delay = _LOCK_RETRY_INTERVAL_S
+
+    def leave(*, forget_entry: bool) -> None:
+        """Exit under one _state_lock hold, so a new arm can never latch onto a worker that is leaving."""
+        with _state_lock:
+            if forget_entry:
+                _locked.pop(role, None)
+            if _wake.get(role) is wake:                  # keep a newer worker's event
+                _wake.pop(role, None)
+
+    try:
+        while True:
+            try:
+                folder = State.settings.get_result_images_directory()   # reads a file: never under _state_lock
+            except Exception:
+                folder = None
+            with _state_lock:
+                entry = _locked.get(role)
+                if entry is None:
+                    if _wake.get(role) is wake:
+                        _wake.pop(role, None)
+                    return                                # already written, or superseded and finished
+                if State.shutting_down or (folder is not None and folder != entry["path"].parent):
+                    _locked.pop(role, None)               # shutdown or changed result folder: nothing to retry
+                    if _wake.get(role) is wake:
+                        _wake.pop(role, None)
+                    return
+                remaining = entry["deadline"] - time.monotonic()
+                if remaining <= 0:
+                    _locked.pop(role, None)
+                    if _wake.get(role) is wake:
+                        _wake.pop(role, None)
+                    log.warning("result image %s is still locked by another program after %.0f min — close the "
+                                "viewer / preview showing it so the station can update the file",
+                                entry["path"], _LOCK_RETRY_WINDOW_S / 60)
+                    return
+            if wake.wait(min(delay, remaining)):
+                wake.clear()                              # a newer image arrived: try it straight away
+                delay = _LOCK_RETRY_INTERVAL_S
+            with _write_locks[role]:
+                try:
+                    folder = State.settings.get_result_images_directory()   # may have changed during the wait
+                except Exception:
+                    folder = None
+                with _state_lock:
+                    entry = _locked.get(role)
+                    if entry is None:
+                        if _wake.get(role) is wake:
+                            _wake.pop(role, None)
+                        return                            # a normal write landed meanwhile
+                    if State.shutting_down or (folder is not None and folder != entry["path"].parent):
+                        _locked.pop(role, None)           # shut down or folder changed during the wait: don't write
+                        if _wake.get(role) is wake:
+                            _wake.pop(role, None)
+                        return
+                try:
+                    # canonical name only: the numbered copies are a normal inspection's job, and a retry
+                    # must never churn them while the canonical file is still held
+                    method, path = _write_image(entry["path"], entry["data"], attempts=1, allow_copy=False)
+                except OSError:
+                    delay = min(_LOCK_RETRY_MAX_INTERVAL_S, delay * 2)
+                    continue                              # still held: wait and try again
+                with _state_lock:
+                    _locked.pop(role, None)
+                    if _wake.get(role) is wake:           # exit atomically: no new arm can latch onto us
+                        _wake.pop(role, None)
+                _touch(path)
+                _drop_stale_copies(path)
+                log.info("result image %s caught up (%s, %d bytes) once the other program released it",
+                         path, method, len(entry["data"]))
+                return
+    except Exception:                                     # a dead worker must never leave a camera stuck
+        log.exception("result image retry worker for %s stopped unexpectedly", role)
+        leave(forget_entry=True)
+        return
+    finally:
+        with _state_lock:
+            if _wake.get(role) is wake:
+                _wake.pop(role, None)
+
+
+def _write_image(path: Path, payload: bytes, attempts: int = 3, allow_copy: bool = True) -> tuple[str, Path]:
     """Write ``payload`` to ``path``, surviving a Windows viewer holding the previous image open.
 
     ``os.replace`` fails with WinError 5 while another process has the target open (Photos, the
@@ -394,7 +528,8 @@ def _write_image(path: Path, payload: bytes, attempts: int = 3) -> tuple[str, Pa
     inspection silently kept the old picture. So: clear read-only, try the atomic replace, then fall
     back to rewriting the file in place (allowed while a reader shares the handle). A viewer that
     opens with read-sharing only still blocks both, so the last resort is a numbered copy next to it:
-    the operator then gets a fresh image under another name instead of a stale one.
+    the operator then gets a fresh image under another name instead of a stale one. ``allow_copy=False``
+    (the background catch-up worker) gives up on the canonical name instead of writing a copy.
     """
     last: Exception | None = None
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -404,7 +539,7 @@ def _write_image(path: Path, payload: bytes, attempts: int = 3) -> tuple[str, Pa
         except OSError:
             pass
     for attempt in range(attempts):
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             tmp.write_bytes(payload)
             os.replace(tmp, path)
@@ -436,6 +571,8 @@ def _write_image(path: Path, payload: bytes, attempts: int = 3) -> tuple[str, Pa
                     os.fsync(handle.fileno())
         except OSError:
             pass
+    if not allow_copy:                                 # the background retry only ever touches the canonical name
+        raise last or OSError(f"could not write {path}")
     for index in range(1, 6):
         alternate = path.with_name(f"{path.stem}_{index}{path.suffix}")
         try:
@@ -453,8 +590,8 @@ def _save_result_image(role: str, image: np.ndarray) -> dict:
     """Overwrite the single latest annotated result image for this camera, and report what happened."""
     filename = _RESULT_FILES[role]
     folder = State.settings.get_result_images_directory()
-    status = {"role": role, "file": filename, "path": None, "ok": False,
-              "method": None, "error": None, "saved_at": None}
+    status = {"role": role, "file": filename, "path": None, "ok": False, "method": None, "error": None,
+              "saved_at": None, "pending": False}
     try:
         if image is None or getattr(image, "size", 0) == 0:
             raise ValueError("no image to save")
@@ -463,29 +600,41 @@ def _save_result_image(role: str, image: np.ndarray) -> dict:
             raise RuntimeError("JPEG encoding failed")
         data = buf.tobytes()
         requested = folder / filename
-        method, path = _write_image(requested, data)
-        written = path.stat().st_size
-        if written != len(data):                      # prove the operator's copy is this inspection
-            raise RuntimeError(f"size mismatch after write ({written} != {len(data)})")
-        try:
-            os.utime(path, None)                      # bump the timestamp so previews refresh
-        except OSError:
-            pass                                      # cosmetic only: the new image is already on disk
-        if path == requested:
-            for stale in folder.glob(f"{path.stem}_[0-9]{path.suffix}"):
-                try:                                  # a copy from an earlier locked write
-                    stale.unlink()
-                except OSError:
-                    pass
-        status.update(ok=True, path=str(path), method=method, file=path.name,
-                      saved_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+        saved_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        with _write_locks[role]:                      # one writer per camera: never stalls the other camera
+            with _state_lock:
+                _LATEST_RESULT[role] = data           # the HTTP copy is always this inspection
+                _LATEST_SAVED_AT[role] = saved_at
+            try:
+                method, path = _write_image(requested, data)
+            except OSError:
+                # the canonical name AND every numbered copy are held: remember this image and let this
+                # camera's retry worker keep trying the canonical name until the program lets go
+                status["pending"] = True
+                _arm_locked_retry(role, requested, data)
+                raise
+            if path == requested:                     # the newest image is on the watched name: stop any retry
+                with _state_lock:
+                    _locked.pop(role, None)
+            written = path.stat().st_size
+            if written != len(data):                  # prove the operator's copy is this inspection
+                raise RuntimeError(f"size mismatch after write ({written} != {len(data)})")
+            _touch(path)
+            if path == requested:
+                _drop_stale_copies(requested)         # under the write lock: a newer _1 can never be hit
+            else:
+                _arm_locked_retry(role, requested, data)
+        status.update(ok=True, path=str(path), method=method, pending=path != requested,
+                      saved_at=saved_at)              # `file` stays the watched name, never the numbered copy
         if path != requested:
             status["error"] = (f"{requested.name} is locked by another program — the new image was "
-                               f"saved as {path.name}")
+                               f"saved as {path.name} and will replace {requested.name} once that "
+                               f"program is closed")
         logging.getLogger("station.results").info("result image %s written (%s, %d bytes)",
                                                   path, method, len(data))
     except Exception as exc:  # never block the line because of a result image, but never hide it either
         status["error"] = str(exc)
+        status["saved_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         logging.getLogger("station.results").error("Could not save %s result image in %s: %s",
                                                    role, folder, exc)
     return status
@@ -973,9 +1122,128 @@ def report_file(report_id: str):
 # ------------------------------------------------------------------ result images folder
 @router.get("/api/result-images/directory")
 def get_result_images_directory() -> dict:
-    return {"directory": str(State.settings.get_result_images_directory()),
+    folder = State.settings.get_result_images_directory()
+    modified: dict[str, str] = {}
+    for filename in _RESULT_FILES.values():            # stat only: never opens or locks the file
+        try:
+            stamp = (folder / filename).stat().st_mtime
+        except OSError:
+            continue
+        modified[filename] = datetime.fromtimestamp(stamp).astimezone().isoformat(timespec="seconds")
+    with _state_lock:
+        pending = sorted(entry["path"].name for entry in _locked.values())
+    return {"directory": str(folder),
             "default": str(config.RESULT_IMAGES_DIR),
-            "files": list(_RESULT_FILES.values())}
+            "files": list(_RESULT_FILES.values()),
+            "modified": modified,      # last write time of each result file (stat; tells a UI whether a catch-up landed)
+            "pending": pending}        # names a viewer is holding open; they catch up when it is closed
+
+
+@router.get("/api/result-images/latest/{role}")
+def latest_result_image(role: str):
+    """The newest result JPEG for a camera, served from memory — reading it never locks the file.
+
+    A viewer that keeps ``code_result.jpg`` / ``thread_result.jpg`` open blocks the station from
+    overwriting them. Anyone who just needs the latest image can open this URL instead (the
+    ``Cache-Control: no-store`` header keeps browsers from showing an older copy, and ``X-Saved-At``
+    says when that image was produced, so an old picture cannot pass for a new one). Before the first
+    inspection of this process it falls back to the file on disk.
+    """
+    _role(role)
+    saved_at = None
+    with _state_lock:
+        data = _LATEST_RESULT.get(role)
+        saved_at = _LATEST_SAVED_AT.get(role)
+    if data is None:
+        path = State.settings.get_result_images_directory() / _RESULT_FILES[role]
+        try:
+            data = path.read_bytes()
+            saved_at = saved_at or datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat(
+                timespec="seconds")
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail="no result image has been saved yet") from exc
+    headers = {"Cache-Control": "no-store"}
+    if saved_at:
+        headers["X-Saved-At"] = saved_at
+    return Response(content=data, media_type="image/jpeg", headers=headers)
+
+
+_RESULT_VIEW_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Latest result images</title>
+<style>
+  body { margin: 0; background: #0f1115; color: #e6e8ec; font: 14px/1.4 system-ui, "Segoe UI", sans-serif; }
+  main { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px; min-height: 100vh; box-sizing: border-box; }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+  section { background: #171a21; border: 1px solid #262a34; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; }
+  h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: #9aa3b2; }
+  img { width: 100%; height: auto; border-radius: 4px; background: #000; }
+  .st { margin-top: 6px; font-size: 12px; color: #7d8798; }
+</style>
+</head>
+<body>
+<main>
+  <section>
+    <h2>2D code camera &mdash; code_result.jpg</h2>
+    <img id="code" alt="Latest 2D code result">
+    <div class="st" id="code-st">waiting for the first image&hellip;</div>
+  </section>
+  <section>
+    <h2>Thread camera &mdash; thread_result.jpg</h2>
+    <img id="thread" alt="Latest thread result">
+    <div class="st" id="thread-st">waiting for the first image&hellip;</div>
+  </section>
+</main>
+<script>
+  var roles = ["code", "thread"];
+  var busy = {};
+  function show(role, text) { document.getElementById(role + "-st").textContent = text; }
+  function refresh(role) {
+    if (busy[role]) return;                        // one request in flight per camera
+    busy[role] = true;
+    var img = document.getElementById(role);
+    fetch("/api/result-images/latest/" + role + "?t=" + Date.now(), { cache: "no-store" })
+      .then(function (res) {
+        if (res.status === 404) { show(role, "no result image yet"); return null; }
+        if (!res.ok) { throw new Error("HTTP " + res.status); }
+        var saved = res.headers.get("X-Saved-At") || "";
+        return res.blob().then(function (blob) { return { blob: blob, saved: saved }; });
+      })
+      .then(function (out) {
+        if (!out) return;
+        var url = URL.createObjectURL(out.blob);
+        var old = img.getAttribute("data-url");
+        img.src = url;
+        img.setAttribute("data-url", url);
+        if (old) URL.revokeObjectURL(old);
+        // the time the station produced the image, never the poll time: a stale image must not look fresh
+        show(role, out.saved ? "image saved at " + out.saved.slice(11, 19) : "updated " + new Date().toLocaleTimeString());
+      })
+      .catch(function () {
+        show(role, img.getAttribute("data-url") ? "station not answering" : "no result image yet");
+      })
+      .then(function () { busy[role] = false; });
+  }
+  roles.forEach(refresh);
+  setInterval(function () { roles.forEach(refresh); }, 2000);
+</script>
+</body>
+</html>
+"""
+
+
+@router.get("/api/result-images/view")
+def result_images_view():
+    """Self-refreshing page of the latest result images, for anyone who watches the results on screen.
+
+    An image viewer (Photos, the Explorer preview pane) shows the image it opened and does not reload it
+    when the station overwrites the file; this page fetches the newest JPEG every 2 seconds and never
+    holds the file open. Point the operator's browser at http://127.0.0.1:8000/api/result-images/view.
+    """
+    return HTMLResponse(content=_RESULT_VIEW_HTML, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/result-images/set-directory")

@@ -214,14 +214,56 @@ function mergeRecheckView(prev: ResultView | null, next: ResultView): ResultView
 const resultImageEntries = (view: ResultView): ResultImageStatus[] =>
   [view.result_images?.code, view.result_images?.thread].filter(Boolean) as ResultImageStatus[];
 
-/** One line under the result: what happened to the latest JPEGs (saved, saved-as-a-copy, failed). */
-function resultImagesNote(view: ResultView): { text: string; tone: 'muted' | 'warn' | 'bad' } | null {
+type ResultDirLive = { pending: string[]; modified?: Record<string, string>; stamp: string };
+
+/** One line under the result: what happened to the latest JPEGs (saved, saved-as-a-copy, failed).
+ *  `dir` is the live /api/result-images/directory snapshot for this part's pending entries, so the
+ *  warning clears itself once the background retry puts the image on the canonical name (or stays if
+ *  the viewer is still holding the file). */
+function resultImagesNote(view: ResultView, dir: ResultDirLive | null): { text: string; tone: 'muted' | 'warn' | 'bad' } | null {
   const entries = resultImageEntries(view);
   if (!entries.length) return null;
-  const failed = entries.find((entry) => !entry.ok);
-  if (failed) return { text: `Result images could not be updated — ${failed.error ?? failed.file}`, tone: 'bad' };
-  const moved = entries.find((entry) => entry.error);
-  if (moved) return { text: moved.error ?? '', tone: 'warn' };
+  const caughtUp = (entry: ResultImageStatus): boolean => {
+    if (!dir || !entry.pending || dir.pending.includes(entry.file)) return false;   // not a pending entry
+    const mtime = Date.parse(dir.modified?.[entry.file] ?? '');
+    const at = Date.parse(entry.saved_at ?? '');
+    return Number.isFinite(mtime) && Number.isFinite(at) && mtime >= at - 1000;
+  };
+  const dropped = (entry: ResultImageStatus): boolean =>
+    !!dir && !!entry.pending && !dir.pending.includes(entry.file) && !caughtUp(entry);   // retry gave up
+  // Every camera is judged on its own: one camera catching up must never turn the note grey while the
+  // other camera's file is still old or failed — that is the stale-image complaint this change is about.
+  const pending: { text: string; tone: 'warn' | 'bad' }[] = [];
+  const caught: string[] = [];
+  for (const entry of entries) {
+    if (!entry.ok) {
+      if (caughtUp(entry)) { caught.push(entry.file); continue; }
+      pending.push({
+        text: dropped(entry)
+          ? `${entry.file} could not be updated — close the viewer showing it, then run the check again`
+          : `Result images could not be updated — ${entry.error ?? entry.file}`,
+        tone: 'bad',
+      });
+    } else if (entry.error) {
+      if (caughtUp(entry)) { caught.push(entry.file); continue; }
+      pending.push({
+        text: dropped(entry)
+          ? `${entry.file} is still locked by another program — close the viewer showing it, then run the check again`
+          : (entry.error ?? ''),
+        tone: 'warn',
+      });
+    }
+  }
+  if (pending.length) {
+    const extra = caught.length ? ` (${caught.join(', ')} caught up)` : '';
+    return {
+      text: pending.map((item) => item.text).join(' · ') + extra,
+      tone: pending.some((item) => item.tone === 'bad') ? 'bad' : 'warn',
+    };
+  }
+  if (caught.length) {
+    return { text: `Result images updated — ${caught.join(', ')} caught up once the other program released it`, tone: 'muted' };
+  }
   const stamps = entries.map((entry) => entry.saved_at?.slice(11, 19)).filter(Boolean) as string[];
   return { text: stamps.length ? `Result images updated at ${stamps[stamps.length - 1]}` : 'Result images not saved',
            tone: 'muted' };
@@ -484,13 +526,55 @@ export default function Home() {
 
   const loadResultDir = useCallback(async () => {
     try {
-      const data = await apiJson<{ directory: string | null; default?: string | null }>('/api/result-images/directory');
+      const data = await apiJson<{ directory: string | null; default?: string | null }>(
+        '/api/result-images/directory'
+      );
       setResultDir(data.directory ?? '');
       setResultDirDefault(data.default ?? '');
     } catch (e) {
       setResultDirError((e as Error).message);
     }
   }, []);
+
+  // A viewer holding a result file open blocks the overwrite; the server retries in the background. Poll
+  // the folder listing while the shown result still says a copy is pending, so the note clears itself
+  // once the canonical file catches up instead of staying on screen until the next part. The stamp keeps
+  // the effect tied to one part's pending entries: a new part must never be judged on the last one's listing.
+  const [resultDirLive, setResultDirLive] = useState<ResultDirLive | null>(null);
+  const pendingStamp = liveView
+    ? resultImageEntries(liveView)
+        .filter((entry) => entry.pending)
+        .map((entry) => `${entry.file}@${entry.saved_at ?? ''}`)
+        .join('|')
+    : '';
+  useEffect(() => {
+    setResultDirLive(null);
+    if (!pendingStamp) return;
+    const watched = pendingStamp.split('|').map((key) => key.split('@')[0]);
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      try {
+        const data = await apiJson<{ pending?: string[]; modified?: Record<string, string> }>(
+          '/api/result-images/directory'
+        );
+        if (stopped) return;
+        const pending = data.pending ?? [];
+        setResultDirLive({ pending, modified: data.modified, stamp: pendingStamp });
+        // keep asking only while the server still lists one of these files as waiting for its catch-up
+        if (watched.some((file) => pending.includes(file))) {
+          timer = window.setTimeout(() => void poll(), 1500);
+        }
+      } catch {
+        if (!stopped) timer = window.setTimeout(() => void poll(), 3000);
+      }
+    };
+    void poll();
+    return () => {
+      stopped = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [pendingStamp]);
 
   // Startup progress: the server answers immediately and brings the model/cameras up in the
   // background, so the operator gets a banner instead of a window that does nothing.
@@ -1346,12 +1430,18 @@ export default function Home() {
             </p>
           )}
           {(() => {
-            const note = resultImagesNote(view);
+            const note = resultImagesNote(view, resultDirLive?.stamp === pendingStamp ? resultDirLive : null);
             if (!note) return null;
             const tone = note.tone === 'bad' ? 'font-semibold text-red-600'
               : note.tone === 'warn' ? 'font-semibold text-amber-700' : 'text-muted-foreground';
             return (
-              <p data-testid="result-images-status" className={`text-xs ${tone}`}>{note.text}</p>
+              <p data-testid="result-images-status" className={`text-xs ${tone}`}>
+                {note.text}
+                {' · '}
+                <a href={apiUrl('/api/result-images/view')} target="_blank" rel="noreferrer" className="underline">
+                  live view
+                </a>
+              </p>
             );
           })()}
         </div>

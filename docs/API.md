@@ -97,7 +97,9 @@ The latest annotated images are overwritten on every run as `<folder>/code_resul
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| GET | `/api/result-images/directory` | – | `{ directory, default, files }` |
+| GET | `/api/result-images/directory` | – | `{ directory, default, files, modified, pending }` (`modified` = last write time of each result file from `stat`; `pending` = file names a viewer is holding open, they catch up when it closes) |
+| GET | `/api/result-images/latest/{role}` | – | the newest result JPEG for `code` / `thread` (`image/jpeg`, `Cache-Control: no-store`, `X-Saved-At` = capture time). Served from memory once this run has produced an image; before that it reads the canonical file from disk (the read is brief, but an overwrite landing in that instant can fall back to `in-place`), and it answers 404 when no file exists yet. |
+| GET | `/api/result-images/view` | – | self-refreshing HTML page showing both latest result images (reloads `/latest/<role>` every 2 s and shows the `X-Saved-At` time, so a stale picture cannot pass for a new one); link to it as "live view" instead of watching the files in an image viewer |
 | POST | `/api/result-images/set-directory` | `{ directory: str \| null }` (null = default) | `{ success, directory }` · 400 with `detail` |
 | POST | `/api/result-images/browse-directory` | – | `{ directory: str \| null }` (native picker on the station PC; does not save) |
 
@@ -231,22 +233,31 @@ startup itself failed. `ready_s` is null while not ready.
 `isready` on the Hercules link is stricter than `ready`: it also requires a non-black frame from every
 camera in use, so a `threadpresence` cannot average warm-up frames into a false NOK.
 
-### Result images in the inspection payload (v1.5.0)
+### Result images in the inspection payload (v1.5.0, `pending` in v1.5.1)
 
 Every result that carries images now also reports what happened to the latest JPEG files:
 
 ```jsonc
 "result_images": {
   "code":   { "role": "code", "file": "code_result.jpg", "path": "…\\result_images\\code_result.jpg",
-              "ok": true, "method": "replace", "error": null, "saved_at": "2026-12-09T14:32:07+05:30" },
+              "ok": true, "method": "replace", "error": null, "pending": false,
+              "saved_at": "2026-12-09T14:32:07+05:30" },
   "thread": { … }
 }
 ```
 
 `method` is `replace` (atomic), `in-place` (a viewer held the file open) or `alternate` (the viewer
 denied writing, so the image was saved as `code_result_1.jpg` and `error` says which file is locked).
+With `alternate`, `pending: true` means the canonical name is retried in the background (one worker per
+camera, every 0.3 s, backing off to 3 s, for 10 minutes; it writes only the canonical name) and catches
+up — the numbered copy is removed — the moment the other program closes the file. `file` is always the
+watched name (`code_result.jpg`); `path` is the file actually written (`…_1.jpg` for `alternate`). After
+the window the station logs a warning and `/api/result-images/directory` stops listing the file as pending.
 `ok: false` with an `error` means the image could not be written at all — the inspection itself still
-stands, this field is about the picture on disk.
+stands, this field is about the picture on disk. It can also come with `pending: true` (the canonical
+file and every numbered copy are held open): the same background worker keeps trying the canonical name
+and catches up when the viewer closes. `saved_at` is set on failures too (when the image was produced),
+so a UI can tell whether a later write to the canonical file was this inspection's image.
 
 `code_quality` (also new) reports the capture the code verdict came from:
 `{ "score": 621, "mean": 96, "clipped": 0.004, "verdict": "GOOD", "message": "" }` — verdict is one of

@@ -100,6 +100,7 @@ def _background_init() -> None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     log.info("station starting: %s (data folder: %s)", config.BASE_DIR, config.DATA_DIR)
+    State.shutting_down = False              # a fresh run: an earlier shutdown (in-process restart) is over
     threading.Thread(target=_background_init, name="station-init", daemon=True).start()
     # Bound on this loop (fast) so the operator line keeps its Hercules link while the rest starts.
     await State.hercules.apply_config(State.settings.get_hercules())

@@ -48,6 +48,24 @@ and restored at startup.
 Every run overwrites one annotated image per camera beside the app:
 `result_images\code_result.jpg` and `result_images\thread_result.jpg` (no history kept). The folder can be changed in SETUP → Reports.
 
+The station never gives up on those two files silently. An image viewer (Photos, the Explorer preview pane,
+a viewer on a shared folder) that keeps `code_result.jpg` open blocks every write to that name: the new image
+is then saved as `code_result_1.jpg` and one background worker per camera retries the canonical name (never
+the numbered copies) for up to 10 minutes, so it catches up — and the numbered copy is removed — the moment
+the viewer is closed. A result note on screen says when that is happening and changes to "caught up" by
+itself once the file is updated (it polls `/api/result-images/directory` while a copy is pending).
+
+A viewer that *did* let the station overwrite the file still shows the picture it opened: Photos and the
+Explorer preview pane do not reload. For watching results on screen use
+`http://127.0.0.1:8000/api/result-images/view` — a page that reloads both latest images every 2 seconds
+from `/api/result-images/latest/<role>`, never holds the files open, and shows the time the station saved
+each image (`X-Saved-At`) so an old picture cannot pass for a new one. The station UI links to it as
+"live view" under the result note.
+
+Not every inspection rewrites both files: a thread re-check (second thread attempt on the same part) keeps
+the earlier `code_result.jpg` on purpose, and a Hercules `threadpresence` with no scanned/typed part number
+updates only `thread_result.jpg`. The result payload's `result_images` says which files were written.
+
 ## Bypass 2D reader (job number)
 
 A switch on the INSPECTION screen (SETUP password needed to turn it on or off; remembered across restarts).

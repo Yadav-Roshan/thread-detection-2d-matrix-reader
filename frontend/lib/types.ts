@@ -41,6 +41,8 @@ export type ResultImageStatus = {
   method: string | null;
   error: string | null;
   saved_at: string | null;
+  /** true when a viewer holds the canonical name open: it is retried in the background (v1.5.1). */
+  pending?: boolean;
 };
 
 /** Startup progress; the UI shows a banner until ``ready``. */
